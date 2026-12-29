@@ -1,0 +1,41 @@
+# Opens the dev -> main PR. It is never approved or merged automatically: the owner does that
+# after testing dev, and the merge triggers release-iso.yml.
+#
+# Requires (not enabled by default): Settings > Actions > General > Workflow permissions >
+# "Allow GitHub Actions to create and approve pull requests". Without it `gh pr create` fails.
+name: PR dev to main
+
+on:
+  push:
+    branches: [dev]
+
+permissions: {}
+
+concurrency:
+  group: pr-dev-to-main
+  cancel-in-progress: false
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open PR if needed
+        run: |
+          open=$(gh pr list --base main --head dev --state open --json number --jq length)
+          if [ "$open" != 0 ]; then
+            echo "PR already open; it picks up the new commits by itself."
+            exit 0
+          fi
+          changes=$(gh api "repos/$GH_REPO/compare/main...dev" --jq 'if .ahead_by > 0 then .files | length else 0 end')
+          if [ "$changes" = 0 ]; then
+            echo "Nothing in dev that is not already in main."
+            exit 0
+          fi
+          gh pr create --base main --head dev --title "Release: dev -> main" \
+            --body "Cambios de dev pendientes de probar. Fusionar a main genera la ISO y un release en borrador."

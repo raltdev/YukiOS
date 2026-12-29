@@ -1,0 +1,66 @@
+name: Release ISO
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release-iso
+  cancel-in-progress: false
+
+jobs:
+  # Runs third-party code (AUR), so it only gets a read token
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          docker system prune -af
+          df -h /
+
+      - name: Build ISO
+        run: docker run --rm --privileged -v "$PWD:/repo" archlinux:base-devel /repo/scripts/ci-build-iso.sh
+
+      # Public repo: artifacts are downloadable by any signed-in user, so the release job deletes it
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iso
+          path: dist/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download ISO
+        run: gh run download "$GITHUB_RUN_ID" --name iso --dir dist
+
+      - name: Create draft release
+        run: |
+          tag="v$(date -u +%Y.%m.%d)-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" dist/*.part-* dist/SHA256SUMS \
+            --draft --target "$GITHUB_SHA" --title "YukiOS $tag" --notes-file dist/RELEASE_NOTES.md
+
+      - name: Delete artifact
+        if: always()
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"; done
