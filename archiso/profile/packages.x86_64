@@ -130,7 +130,7 @@ xl2tpd
 zsh
 
 # Calamares installer & dependencies
-calamares
+cachyos-calamares-next
 kpmcore
 ckbcomp
 hwinfo
@@ -156,7 +156,6 @@ breeze-icons
 dolphin
 sddm
 sddm-kcm
-plasma-x11-session
 spectacle
 ark
 polkit-kde-agent
