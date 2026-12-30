@@ -42,6 +42,10 @@ if [ "$CLEAN" = true ]; then
     rm -f "${OUT_DIR}"/*.iso
 fi
 
+# The terminal installer takes PortProton from the ISO (git-ignored copy)
+install -Dm644 "${PROJECT_ROOT}/binaries/built/apps/portproton.pkg.tar.zst" \
+    "${PROFILE_DIR}/airootfs/opt/yukios-installer/binaries/built/apps/portproton.pkg.tar.zst"
+
 # Run mkarchiso with elevated privileges
 if command -v pkexec &>/dev/null; then
     pkexec mkarchiso -v -w "${WORK_DIR}" -o "${OUT_DIR}" "${PROFILE_DIR}"
