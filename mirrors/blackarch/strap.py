@@ -2,40 +2,23 @@
 # strap.py - setup BlackArch Linux keyring and install initial packages
 
 import os
+import re
 import sys
 import tempfile
 import urllib.request
 import subprocess
 import shutil
-import hashlib
+import glob
 
-def get_latest_version():
-    try:
-        response = urllib.request.urlopen('https://blackarch.org/strap.sh', timeout=8)
-        content_bytes = response.read()
-        
-        # Verify SHA1 sum to prevent MITM
-        expected_sha1 = "00688950aaf5e5804d2abebb8d3d3ea1d28525ed"
-        actual_sha1 = hashlib.sha1(content_bytes).hexdigest()
-        
-        if actual_sha1 != expected_sha1:
-            print(f"\033[1;31m[-] ERROR: MITM Protection! strap.sh SHA1 mismatch.\033[0m", file=sys.stderr)
-            print(f"\033[1;31m    Expected: {expected_sha1}\033[0m", file=sys.stderr)
-            print(f"\033[1;31m    Got:      {actual_sha1}\033[0m", file=sys.stderr)
-            sys.exit(1337)
-            
-        content = content_bytes.decode('utf-8')
-        for line in content.splitlines():
-            if line.startswith('VERSION='):
-                return line.split('=')[1].strip().strip('"').strip("'")
-    except SystemExit:
-        raise
-    except Exception:
-        print("\033[1;31m[!] WARNING: Could not fetch the latest version from blackarch.org. Falling back to 20251011\033[0m", file=sys.stderr)
-    return "20251011"
-
-VERSION = get_latest_version()
 MIRROR_F = "blackarch-mirrorlist"
+REPO = "https://blackarch.org/blackarch/blackarch/os/x86_64"
+# keep in sync with KEYRING_SIGNERS in https://blackarch.org/strap.sh
+KEYRING_SIGNERS = (
+    "8F9A9793CB8591147C2EC70566E0CDBD1E01F333",
+    "A0917C4147A37007CB54C1CFD295AA940EFDDF62",
+    "4345771566D76038C7FEB43863EC0ADBEA87E4E3",
+    "F9A6E68A711354D84A9B91637533BAFE69A25079",
+)
 
 def err(msg):
     print(f"\033[1;31m[-] ERROR: {msg}\033[0m", file=sys.stderr)
@@ -57,69 +40,48 @@ def check_internet():
     except Exception:
         err("You don't have an Internet connection!")
 
-def calculate_sha256(filepath):
-    sha256_hash = hashlib.sha256()
-    try:
-        with open(filepath, "rb") as f:
-            for byte_block in iter(lambda: f.read(4096), b""):
-                sha256_hash.update(byte_block)
-        return sha256_hash.hexdigest()
-    except Exception as e:
-        warn(f"Failed to calculate SHA256 for {filepath}: {e}")
-        return None
-
 def fetch_keyring():
-    keyring_url = f"https://www.blackarch.org/keyring/blackarch-keyring-{VERSION}.tar.gz"
-    sig_url = f"https://www.blackarch.org/keyring/blackarch-keyring-{VERSION}.tar.gz.sig"
     try:
-        urllib.request.urlretrieve(keyring_url, f"blackarch-keyring-{VERSION}.tar.gz")
-        urllib.request.urlretrieve(sig_url, f"blackarch-keyring-{VERSION}.tar.gz.sig")
-        
-        keyring_file = f"blackarch-keyring-{VERSION}.tar.gz"
-        hash_val = calculate_sha256(keyring_file)
-        if hash_val:
-            msg_print(f"Downloaded {keyring_file}")
-            msg_print(f"SHA256 Checksum: {hash_val}")
-            
+        urllib.request.urlretrieve(f"{REPO}/blackarch.db", "blackarch.db")
+        desc = subprocess.check_output(['bsdtar', '-xOf', 'blackarch.db', 'blackarch-keyring-*/desc'], text=True).splitlines()
+        package = os.path.basename(desc[desc.index('%FILENAME%') + 1])
+        if not re.fullmatch(r'blackarch-keyring-[0-9][\w.+-]*-any\.pkg\.tar\.(zst|xz)', package):
+            raise ValueError(f"unexpected package name: {package!r}")
+        urllib.request.urlretrieve(f"{REPO}/{package}", package)
+        urllib.request.urlretrieve(f"{REPO}/{package}.sig", f"{package}.sig")
     except Exception as e:
         err(f"Failed to fetch keyring: {e}")
+    return package
 
-def verify_keyring():
-    key = "4345771566D76038C7FEB43863EC0ADBEA87E4E3"
-    servers = [
-        "keyserver.ubuntu.com",
-        "hkps://keyserver.ubuntu.com:443",
-        "hkp://pgp.mit.edu:80"
-    ]
-    success = False
-    for server in servers:
-        if subprocess.run(['gpg', '--keyserver', server, '--recv-keys', key], 
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            success = True
-            break
-            
-    if not success:
-        err("could not verify the key. Please check: https://blackarch.org/faq.html")
-        
-    if subprocess.run(['gpg', '--keyserver-options', 'no-auto-key-retrieve',
-                       '--with-fingerprint', f"blackarch-keyring-{VERSION}.tar.gz.sig"],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-        err("invalid keyring signature. please stop by https://matrix.to/#/#BlackArch:matrix.org")
-
-def delete_signature():
-    sig_file = f"blackarch-keyring-{VERSION}.tar.gz.sig"
-    if os.path.exists(sig_file):
-        os.remove(sig_file)
+def verify_keyring(package):
+    # throwaway keyring so root's ~/.gnupg is left alone
+    with tempfile.TemporaryDirectory() as home:
+        gpg = ['gpg', '--homedir', home]
+        for fingerprint in KEYRING_SIGNERS:
+            for server in ("keyserver.ubuntu.com", "hkps://keyserver.ubuntu.com:443", "hkps://pgp.mit.edu"):
+                if subprocess.run(gpg + ['--keyserver', server, '--recv-keys', fingerprint],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    break
+        result = subprocess.run(gpg + ['--status-fd', '1', '--verify', f"{package}.sig", package],
+                                capture_output=True, text=True)
+        subprocess.run(['gpgconf', '--homedir', home, '--kill', 'all'], check=False)
+    # last field of VALIDSIG is the primary key fingerprint (handles subkeys)
+    signers = [line.split()[-1] for line in result.stdout.splitlines() if line.startswith('[GNUPG:] VALIDSIG ')]
+    if result.returncode != 0 or not signers or any(signer not in KEYRING_SIGNERS for signer in signers):
+        err("invalid or untrusted keyring signature. please stop by https://matrix.to/#/#BlackArch:matrix.org")
+    msg_print(f"Keyring signed by {signers[0]}")
 
 def check_pacman_gnupg():
-    subprocess.run(['pacman-key', '--init'], check=False)
+    subprocess.run(['pacman-key', '--init'], check=True)
 
-def install_keyring():
-    keyring_file = f"blackarch-keyring-{VERSION}.tar.gz"
-    keyring_dir = "/usr/share/pacman/keyrings/"
-    os.makedirs(keyring_dir, exist_ok=True)
-    subprocess.run(['tar', 'xfz', keyring_file, '--strip-components=1', '-C', keyring_dir], check=True)
-    subprocess.run(['pacman-key', '--populate'], check=False)
+def install_keyring(package):
+    os.mkdir('pkg')
+    subprocess.run(['bsdtar', '-xf', package, '-C', 'pkg', 'usr/share/pacman/keyrings'], check=True)
+    os.makedirs('/usr/share/pacman/keyrings', exist_ok=True)
+    for path in glob.glob('pkg/usr/share/pacman/keyrings/*'):
+        shutil.copy(path, '/usr/share/pacman/keyrings/')
+    subprocess.run(['pacman-key', '--populate', 'blackarch'], check=True)
+    subprocess.run(['pacman', '-U', '--noconfirm', '--overwrite', '/usr/share/pacman/keyrings/blackarch*', package], check=True)
 
 def get_mirror():
     mirror_p = "/etc/pacman.d"
@@ -154,12 +116,10 @@ def update_pacman_conf():
             f.write(f"Include = /etc/pacman.d/{MIRROR_F}\n")
 
 def pacman_update():
-    if subprocess.run(['pacman', '-Syy']).returncode == 0:
-        return
-    warn("Synchronizing pacman has failed. Please try manually: pacman -Syy")
+    subprocess.run(['pacman', '-Syy'], check=True)
 
 def pacman_upgrade():
-    subprocess.run(['pacman', '-Syyu', '--noconfirm'], check=False)
+    subprocess.run(['pacman', '-Su', '--noconfirm'], check=True)
 
 def blackarch_setup():
     msg_print('installing blackarch keyring...')
@@ -172,13 +132,10 @@ def blackarch_setup():
             os.chdir(tmpdir)
             try:
                 check_internet()
-                fetch_keyring()
-                #verify_keyring()
-                delete_signature()
+                package = fetch_keyring()
+                verify_keyring(package)
                 check_pacman_gnupg()
-                install_keyring()
-                pacman_update()
-                pacman_upgrade()
+                install_keyring(package)
             finally:
                 os.chdir(old_cwd)
                 
@@ -200,11 +157,12 @@ def blackarch_setup():
             
         msg_print('updating package databases')
         pacman_update()
+        pacman_upgrade()
     finally:
         os.umask(old_umask)
         
     msg_print('installing blackarch-mirrorlist package')
-    subprocess.run(['pacman', '-S', '--noconfirm', 'blackarch-mirrorlist'], check=False)
+    subprocess.run(['pacman', '-S', '--noconfirm', 'blackarch-mirrorlist'], check=True)
     
     pacnew_file = "/etc/pacman.d/blackarch-mirrorlist.pacnew"
     mirror_file = "/etc/pacman.d/blackarch-mirrorlist"
@@ -221,11 +179,10 @@ def nalca_install(root="/mnt", user: str = ""):
     dest_path = os.path.join(root, "home", user, "strap.py")
     os.makedirs(os.path.join(root, "home", user), exist_ok=True)
     shutil.copy2(script_path, dest_path)
-    subprocess.run(["arch-chroot", root, f"/home/{user}/strap.py"], check=True)
     try:
+        subprocess.run(["arch-chroot", root, "python3", f"/home/{user}/strap.py"], check=True)
+    finally:
         os.remove(dest_path)
-    except OSError:
-        pass
     msg_print("BlackArch setup completed successfully.")
 
 if __name__ == '__main__':
